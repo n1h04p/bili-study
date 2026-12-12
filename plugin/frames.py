@@ -27,10 +27,16 @@ def media_url_allowed(url):
         return False
 
 
-def select_stream(payload):
+def select_stream(payload, track="video"):
     if payload.get("is_drm") or payload.get("drm_tech_type"):
-        raise core.BiliError("该播放源标记为受保护内容，不支持提取画面。")
-    streams = (payload.get("dash") or {}).get("video") or []
+        raise core.BiliError("该播放源标记为受保护内容，不支持提取媒体。")
+    streams = (payload.get("dash") or {}).get(track) or []
+    if track == "audio":
+        for stream in sorted(streams, key=lambda s: s.get("bandwidth") or 0, reverse=True):
+            url = stream.get("baseUrl") or stream.get("base_url") or ""
+            if media_url_allowed(url):
+                return url
+        raise core.BiliError("没有可读取的普通 DASH 音轨，不能据此判断视频无声。")
     candidates = [s for s in streams if 0 < s.get("height", 0) <= 1080 and s.get("codecid") in (7, 12, 13)]
     candidates.sort(key=lambda s: (s.get("height", 0), s.get("codecid") == 7, -s.get("bandwidth", 0)), reverse=True)
     for stream in candidates:
@@ -63,7 +69,7 @@ class RangeReader(io.RawIOBase):
 
     def _fetch(self, start, end):
         if time.monotonic() >= self.deadline:
-            raise core.BiliError("提取画面超时，请换一个时间点。")
+            raise core.BiliError("提取媒体超时，请换一个时间点。")
         # No Cookie is sent to the CDN. Never follow redirects to another host.
         with self.client.stream("GET", self.url, headers={"Range": f"bytes={start}-{end}"}) as response:
             if response.status_code != 206:
@@ -80,7 +86,7 @@ class RangeReader(io.RawIOBase):
                 data.extend(chunk)
                 self.fetched += len(chunk)
                 if len(data) > end - start + 1 or self.fetched > self.budget or time.monotonic() >= self.deadline:
-                    raise core.BiliError("提取画面超出时间或流量上限，已停止。")
+                    raise core.BiliError("提取媒体超出时间或流量上限，已停止。")
             if len(data) != b - a + 1:
                 raise core.BiliError("视频分段不完整。")
             return bytes(data)
@@ -137,11 +143,16 @@ class RangeReader(io.RawIOBase):
         super().close()
 
 
-def decode_frame(reader, seconds, max_width):
+def open_media(reader):
     import av
     # Force an MP4 demuxer and disable external references. All networking stays
     # in RangeReader, never in the decoder or a playlist parser.
-    with av.open(reader, mode="r", format="mov", options={"enable_drefs": "0", "use_absolute_path": "0", "protocol_whitelist": ""}) as container:
+    return av.open(reader, mode="r", format="mov", options={
+        "enable_drefs": "0", "use_absolute_path": "0", "protocol_whitelist": ""})
+
+
+def decode_frame(reader, seconds, max_width):
+    with open_media(reader) as container:
         if not container.streams.video:
             raise core.BiliError("播放源没有视频轨道。")
         stream = container.streams.video[0]
